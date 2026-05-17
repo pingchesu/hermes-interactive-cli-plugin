@@ -1,0 +1,9 @@
+name: interactive-cli
+version: "0.1.0"
+description: Manage interactive CLI/TUI sessions (Claude Code, Codex, OpenCode) on top of Hermes terminal/process primitives.
+author: Hermes Contributors
+kind: standalone
+provides_tools:
+  - interactive_cli
+provides_commands:
+  - icli

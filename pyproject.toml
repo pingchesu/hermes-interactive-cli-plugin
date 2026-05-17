@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-interactive-cli"
+version = "0.1.0"
+description = "Hermes plugin: manage interactive CLI sessions (Claude Code, Codex, OpenCode)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "Hermes Contributors" }]
+keywords = ["hermes", "plugin", "claude-code", "codex", "opencode", "tui"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+]
+
+[project.entry-points."hermes_agent.plugins"]
+interactive-cli = "hermes_interactive_cli:register"
+
+[tool.setuptools]
+packages = ["hermes_interactive_cli"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -33,12 +33,16 @@ back-and-forth conversation with the inner CLI.
 ## Install
 
 ```bash
-git clone https://github.com/your-org/hermes-interactive-cli-plugin.git \
+hermes plugins install pingchesu/hermes-interactive-cli-plugin --enable
+```
+
+Manual install is also supported:
+
+```bash
+git clone https://github.com/pingchesu/hermes-interactive-cli-plugin.git \
     ~/.hermes/plugins/interactive-cli
 hermes plugins enable interactive-cli
 ```
-
-(or copy the directory in by hand if you prefer)
 
 The plugin only depends on the Hermes plugin context API
 (`register_tool`, `register_command`, `dispatch_tool`) — no Hermes
@@ -105,8 +109,12 @@ it manually inside one chat thread.
   is off by default. Permission / approval prompts inside Claude Code are
   *not* auto-confirmed.
 - Workdirs are validated to exist and be directories before `start`.
-- `env_overrides` keys are validated (must match `[A-Za-z_][A-Za-z0-9_]*`)
-  and values are `shlex.quote`'d.
+- `env_overrides` keys are validated (must match `[A-Za-z_][A-Za-z0-9_]*`).
+  Secret-looking keys (`TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, etc.) are
+  refused because Hermes terminal launches currently do not provide a separate
+  environment channel. Accepted non-secret values are shell-quoted for launch;
+  all leading launch environment values (including auto-injected `HOME`/`PATH`)
+  are redacted from plugin state/tool responses.
 - The plugin warns (but does not refuse) if `TERMINAL_ENV != local`, since
   PTY behaviour outside the local backend isn't guaranteed.
 

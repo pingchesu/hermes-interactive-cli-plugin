@@ -55,7 +55,11 @@ INTERACTIVE_CLI_SCHEMA = {
             },
             "env_overrides": {
                 "type": "object",
-                "description": "Optional environment variables to prepend to the launch command.",
+                "description": (
+                    "Optional non-secret environment variables to prepend to the launch command. "
+                    "Secret-looking keys are refused because terminal launches do not have a separate env channel; "
+                    "accepted values are redacted from plugin state and responses."
+                ),
                 "additionalProperties": {"type": "string"},
             },
             "prompt": {

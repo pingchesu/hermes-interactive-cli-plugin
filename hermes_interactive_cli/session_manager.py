@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from .adapters import Adapter, get_adapter
+from .adapters import Adapter, get_adapter, redact_command
 from .paths import atomic_write_text, plugin_state_dir
 from .sanitize import strip_ansi, tail_lines
 
@@ -80,6 +82,53 @@ def _coerce_dispatch_result(result: Any) -> Dict[str, Any]:
 
 def _is_local_terminal_env() -> bool:
     return (os.environ.get("TERMINAL_ENV") or "local").lower() == "local"
+
+
+def _redact_launch_from_payload(value: Any, launch_cmd: str, display_cmd: str) -> Any:
+    """Recursively replace the real launch command in dispatch diagnostics."""
+    if isinstance(value, str):
+        redacted = value.replace(launch_cmd, display_cmd)
+        try:
+            launch_tokens = shlex.split(launch_cmd)
+            display_tokens = shlex.split(display_cmd)
+        except ValueError:
+            return redacted
+        for launch_token, display_token in zip(launch_tokens, display_tokens):
+            if "<redacted>" not in display_token:
+                continue
+            redacted = redacted.replace(launch_token, display_token)
+            if "=" in launch_token:
+                key, token_value = launch_token.split("=", 1)
+                quoted_value = shlex.quote(token_value)
+                for raw_form in (
+                    f"{key}={token_value}",
+                    f"{key}={quoted_value}",
+                    f'{key}="{token_value}"',
+                    f"{key}='{token_value}'",
+                ):
+                    redacted = redacted.replace(raw_form, display_token)
+                # Dispatch diagnostics may echo only a prefix of a shell-quoted
+                # env assignment (e.g. `FOO='hello`). Redact the whole observed
+                # assignment fragment rather than trying to preserve partial text.
+                redacted = re.sub(
+                    rf"(?<![A-Za-z0-9_]){re.escape(key)}=(?:'[^']*'?|\"[^\"]*\"?|\S*)",
+                    display_token,
+                    redacted,
+                )
+        return redacted
+    if isinstance(value, dict):
+        return {k: _redact_launch_from_payload(v, launch_cmd, display_cmd) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_launch_from_payload(v, launch_cmd, display_cmd) for v in value]
+    return value
+
+
+def _dispatch_failed(out: Dict[str, Any]) -> bool:
+    return out.get("success") is False or bool(out.get("error"))
+
+
+def _dispatch_error(out: Dict[str, Any], default: str) -> str:
+    return str(out.get("error") or default)
 
 
 class SessionManager:
@@ -218,6 +267,7 @@ class SessionManager:
             launch_cmd = adapter.build_command(env_overrides, str(wd_path))
         except ValueError as exc:
             return {"success": False, "action": "start", "error": str(exc)}
+        display_cmd = redact_command(launch_cmd, env_overrides)
 
         key = derive_session_key(session_key, cli, str(wd_path))
 
@@ -244,12 +294,12 @@ class SessionManager:
         }
         raw = self._dispatch("terminal", terminal_args)
         session_id = raw.get("session_id") or raw.get("id")
-        if not session_id:
+        if _dispatch_failed(raw) or not session_id:
             return {
                 "success": False,
                 "action": "start",
-                "error": "terminal dispatch did not return a session_id",
-                "raw": raw,
+                "error": _dispatch_error(raw, "terminal dispatch did not return a session_id"),
+                "raw": _redact_launch_from_payload(raw, launch_cmd, display_cmd),
                 "warnings": warnings,
             }
 
@@ -259,7 +309,7 @@ class SessionManager:
             session_id=str(session_id),
             cli=adapter.name,
             workdir=str(wd_path),
-            command=launch_cmd,
+            command=display_cmd,
             created_at=now,
             last_used_at=now,
             exit_strategy=adapter.exit_strategy,
@@ -285,10 +335,16 @@ class SessionManager:
             trust_outcome = self._maybe_auto_trust(record, adapter)
             if trust_outcome:
                 result["auto_trust"] = trust_outcome
+                if trust_outcome.get("error"):
+                    result["success"] = False
+                    result["error"] = trust_outcome["error"]
 
         if prompt:
             send_result = self.send(session_key=key, prompt=prompt, raw=False)
             result["initial_send"] = send_result
+            if send_result.get("success") is not True:
+                result["success"] = False
+                result["error"] = send_result.get("error") or "initial prompt send failed"
 
         return result
 
@@ -307,9 +363,21 @@ class SessionManager:
             return {"applied": False, "reason": "adapter does not support auto-trust"}
         for _ in range(max(1, poll_attempts)):
             snapshot = self._dispatch("process", {"action": "poll", "session_id": record.session_id})
+            if _dispatch_failed(snapshot):
+                return {
+                    "applied": False,
+                    "error": _dispatch_error(snapshot, "auto-trust poll failed"),
+                    "raw": snapshot,
+                }
             text = strip_ansi(snapshot.get("output") or snapshot.get("data") or "")
             if any(hint.lower() in text.lower() for hint in adapter.trust_hints):
-                self._dispatch("process", {"action": "submit", "session_id": record.session_id, "data": ""})
+                submit = self._dispatch("process", {"action": "submit", "session_id": record.session_id, "data": ""})
+                if _dispatch_failed(submit):
+                    return {
+                        "applied": False,
+                        "error": _dispatch_error(submit, "auto-trust submit failed"),
+                        "raw": submit,
+                    }
                 with self._lock:
                     record.auto_trust_armed = False
                     self._persist()
@@ -348,14 +416,16 @@ class SessionManager:
         record.last_used_at = time.time()
         with self._lock:
             self._persist()
+        failed = _dispatch_failed(out)
         return {
-            "success": bool(out.get("success", True)) if isinstance(out, dict) else True,
+            "success": not failed,
             "action": "send",
             "session_key": record.session_key,
             "session_id": record.session_id,
             "cli": record.cli,
             "raw": raw,
             "dispatched": out,
+            **({"error": _dispatch_error(out, "process send failed")} if failed else {}),
         }
 
     def poll(
@@ -369,6 +439,16 @@ class SessionManager:
         if record is None:
             return {"success": False, "action": "poll", "error": "no matching session found"}
         out = self._dispatch("process", {"action": "poll", "session_id": record.session_id})
+        if _dispatch_failed(out):
+            return {
+                "success": False,
+                "action": "poll",
+                "session_key": record.session_key,
+                "session_id": record.session_id,
+                "cli": record.cli,
+                "error": _dispatch_error(out, "process poll failed"),
+                "raw": out,
+            }
         raw_text = out.get("output") or out.get("data") or ""
         clean = strip_ansi(raw_text)
         if lines is not None:
@@ -405,6 +485,16 @@ class SessionManager:
             },
         )
         text = out.get("output") or out.get("data") or ""
+        if _dispatch_failed(out):
+            return {
+                "success": False,
+                "action": "log",
+                "session_key": record.session_key,
+                "session_id": record.session_id,
+                "cli": record.cli,
+                "error": _dispatch_error(out, "process log failed"),
+                "raw": out,
+            }
         return {
             "success": True,
             "action": "log",
@@ -463,7 +553,7 @@ class SessionManager:
             self._persist()
 
         return {
-            "success": True,
+            "success": not any(_dispatch_failed(out) for out in outcomes),
             "action": "stop",
             "session_key": record.session_key,
             "session_id": record.session_id,

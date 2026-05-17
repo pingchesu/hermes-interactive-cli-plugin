@@ -9,6 +9,17 @@ from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional
 
 
+_SENSITIVE_ENV_NAME_PARTS = (
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+)
+
+
 @dataclass(frozen=True)
 class Adapter:
     """How to drive one interactive CLI."""
@@ -29,6 +40,11 @@ def _format_env_prefix(env_overrides: Mapping[str, str]) -> str:
     for key, value in env_overrides.items():
         if not _is_safe_env_key(key):
             raise ValueError(f"Invalid environment variable name: {key!r}")
+        if _is_sensitive_env_key(key):
+            raise ValueError(
+                f"Refusing to put sensitive environment variable {key!r} in the launch command. "
+                "Configure secrets in the CLI/provider directly instead."
+            )
         parts.append(f"{key}={shlex.quote(str(value))}")
     return " ".join(parts)
 
@@ -39,6 +55,38 @@ def _is_safe_env_key(key: str) -> bool:
     if not (key[0].isalpha() or key[0] == "_"):
         return False
     return all(ch.isalnum() or ch == "_" for ch in key)
+
+
+def _is_sensitive_env_key(key: str) -> bool:
+    upper = key.upper()
+    return any(part in upper for part in _SENSITIVE_ENV_NAME_PARTS)
+
+
+def redact_command(command: str, env_overrides: Mapping[str, str]) -> str:
+    """Return a display-safe command with leading environment values hidden.
+
+    Hermes' terminal primitive currently accepts environment overrides only by
+    embedding them in the shell command. The real command is needed for launch,
+    but plugin state and tool responses should not persist caller-supplied
+    values or auto-injected HOME/PATH values from the local Claude adapter.
+    """
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return "<redacted launch command>"
+
+    redacted_tokens: List[str] = []
+    in_env_prefix = True
+    for token in tokens:
+        if in_env_prefix and "=" in token:
+            key, _value = token.split("=", 1)
+            if _is_safe_env_key(key):
+                redacted_tokens.append(f"{key}=<redacted>")
+                continue
+        in_env_prefix = False
+        redacted_tokens.append(shlex.quote(token))
+
+    return " ".join(redacted_tokens)
 
 
 def _claude_command(env_overrides: Mapping[str, str], workdir: str) -> str:
@@ -151,4 +199,5 @@ __all__ = [
     "CODEX_ADAPTER",
     "OPENCODE_ADAPTER",
     "get_adapter",
+    "redact_command",
 ]

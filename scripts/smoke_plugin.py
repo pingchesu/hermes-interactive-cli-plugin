@@ -65,6 +65,9 @@ def main() -> int:
         workdir = Path(tmp) / "project"
         workdir.mkdir()
         os.environ["HERMES_HOME"] = str(Path(tmp) / "hermes-home")
+        os.environ["HERMES_SESSION_PLATFORM"] = "smoke"
+        os.environ["HERMES_SESSION_CHAT_ID"] = "chat"
+        os.environ["HERMES_SESSION_THREAD_ID"] = "thread"
 
         dispatch = FakeDispatch()
         ctx = FakeCtx(dispatch)
@@ -75,28 +78,38 @@ def main() -> int:
         tool = ctx.tool["handler"]
 
         steps: List[Tuple[str, Dict[str, Any]]] = [
-            ("start", {"action": "start", "cli": "claude", "workdir": str(workdir), "session_key": "smoke"}),
-            ("send", {"action": "send", "session_key": "smoke", "prompt": "hello"}),
-            ("poll", {"action": "poll", "session_key": "smoke", "lines": 5}),
-            ("log", {"action": "log", "session_key": "smoke", "offset": 0, "limit": 10}),
-            ("status", {"action": "status", "session_key": "smoke"}),
+            ("start", {"action": "start", "cli": "claude", "workdir": str(workdir)}),
+            ("send", {"action": "send", "prompt": "hello"}),
+            ("poll", {"action": "poll", "lines": 5}),
+            ("log", {"action": "log", "offset": 0, "limit": 10}),
+            ("status", {"action": "status"}),
             ("list", {"action": "list"}),
-            ("stop", {"action": "stop", "session_key": "smoke"}),
         ]
 
         for label, payload in steps:
             raw = tool(payload)
             parsed = json.loads(raw)
-            ok = parsed.get("success", True)
+            ok = parsed.get("success") is True
             marker = "ok" if ok else "FAIL"
             print(f"[{marker}] {label}: {raw}")
             if not ok:
                 return 1
 
         slash = ctx.command["handler"]
-        print("[ok] slash poll:", slash("poll"))
-        print("[ok] slash list:", slash("list"))
-        return 0
+        for label, raw in (("slash poll", slash("poll")), ("slash list", slash("list"))):
+            parsed = json.loads(raw)
+            ok = parsed.get("success") is True
+            marker = "ok" if ok else "FAIL"
+            print(f"[{marker}] {label}: {raw}")
+            if not ok:
+                return 1
+
+        raw = tool({"action": "stop"})
+        parsed = json.loads(raw)
+        ok = parsed.get("success") is True
+        marker = "ok" if ok else "FAIL"
+        print(f"[{marker}] stop: {raw}")
+        return 0 if ok else 1
 
 
 if __name__ == "__main__":

@@ -62,6 +62,105 @@ def test_start_persists_session(fake_dispatch, state_dir, workdir):
     assert "persist-me" in raw["sessions"]
 
 
+def test_start_redacts_env_override_values_from_state_and_response(fake_dispatch, state_dir, workdir):
+    mgr = SessionManager(dispatch=fake_dispatch, state_dir=state_dir)
+    result = mgr.start(
+        cli="custom",
+        command="python -q",
+        workdir=str(workdir),
+        session_key="redact-me",
+        env_overrides={"VISIBLE_SETTING": "nonsecret-value"},
+    )
+    assert result["success"] is True
+    assert "nonsecret-value" in fake_dispatch.calls_for("terminal")[0]["command"]
+    assert "nonsecret-value" not in result["command"]
+    assert "VISIBLE_SETTING=<redacted>" in result["command"]
+    raw = json.loads((state_dir / "sessions.json").read_text())
+    persisted = raw["sessions"]["redact-me"]["command"]
+    assert "nonsecret-value" not in persisted
+    assert "<redacted>" in persisted
+
+
+def test_start_rejects_sensitive_env_override_keys(fake_dispatch, state_dir, workdir):
+    mgr = SessionManager(dispatch=fake_dispatch, state_dir=state_dir)
+    result = mgr.start(
+        cli="custom",
+        command="python -q",
+        workdir=str(workdir),
+        session_key="secret-env",
+        env_overrides={"API_KEY": "super-secret"},
+    )
+    assert result["success"] is False
+    assert "sensitive" in result["error"]
+    assert fake_dispatch.calls_for("terminal") == []
+
+
+def test_start_failure_redacts_echoed_launch_command(state_dir, workdir):
+    def dispatch(name, args):
+        if name == "terminal":
+            return {
+                "success": False,
+                "error": "launch failed",
+                "echo": {"command": args["command"]},
+            }
+        return {"success": True}
+
+    mgr = SessionManager(dispatch=dispatch, state_dir=state_dir)
+    result = mgr.start(
+        cli="custom",
+        command="python -q",
+        workdir=str(workdir),
+        session_key="launch-fail",
+        env_overrides={"VISIBLE_SETTING": "nonsecret-value"},
+    )
+    assert result["success"] is False
+    raw_json = json.dumps(result["raw"])
+    assert "nonsecret-value" not in raw_json
+    assert "VISIBLE_SETTING=<redacted>" in raw_json
+
+
+def test_start_failure_redacts_partial_echoed_launch_command(state_dir, workdir):
+    def dispatch(name, args):
+        if name == "terminal":
+            return {
+                "success": False,
+                "error": "launch failed",
+                "echo": args["command"].split()[0],
+            }
+        return {"success": True}
+
+    mgr = SessionManager(dispatch=dispatch, state_dir=state_dir)
+    result = mgr.start(
+        cli="custom",
+        command="python -q",
+        workdir=str(workdir),
+        session_key="launch-fail-partial",
+        env_overrides={"VISIBLE_SETTING": "hello world"},
+    )
+    raw_json = json.dumps(result["raw"])
+    assert "hello" not in raw_json
+    assert "world" not in raw_json
+    assert "VISIBLE_SETTING=<redacted>" in raw_json
+
+
+def test_start_failure_honors_terminal_error_even_with_session_id(state_dir, workdir):
+    def dispatch(name, args):
+        if name == "terminal":
+            return {"success": False, "error": "launch failed", "session_id": "bad-sid"}
+        return {"success": True}
+
+    mgr = SessionManager(dispatch=dispatch, state_dir=state_dir)
+    result = mgr.start(
+        cli="custom",
+        command="python -q",
+        workdir=str(workdir),
+        session_key="launch-fail-with-id",
+    )
+    assert result["success"] is False
+    assert result["error"] == "launch failed"
+    assert mgr.resolve("launch-fail-with-id", None) is None
+
+
 def test_start_duplicate_session_key_refuses(fake_dispatch, state_dir, workdir):
     mgr = SessionManager(dispatch=fake_dispatch, state_dir=state_dir)
     first = mgr.start(cli="claude", workdir=str(workdir), session_key="dupe")
@@ -76,6 +175,15 @@ def test_start_sends_initial_prompt_via_process(fake_dispatch, state_dir, workdi
     mgr.start(cli="claude", workdir=str(workdir), session_key="k", prompt="hello")
     submits = [a for a in fake_dispatch.calls_for("process") if a.get("action") == "submit"]
     assert any(a.get("data") == "hello" for a in submits)
+
+
+def test_start_initial_prompt_failure_marks_start_failed(fake_dispatch, state_dir, workdir):
+    mgr = SessionManager(dispatch=fake_dispatch, state_dir=state_dir)
+    fake_dispatch.set_responder("process", lambda args: {"error": "stdin closed"})
+    result = mgr.start(cli="claude", workdir=str(workdir), session_key="k", prompt="hello")
+    assert result["success"] is False
+    assert result["error"] == "stdin closed"
+    assert result["initial_send"]["success"] is False
 
 
 def test_start_codex_warns_outside_git(fake_dispatch, state_dir, workdir):
@@ -141,6 +249,34 @@ def test_start_auto_trust_presses_enter_when_prompt_shown(state_dir, workdir):
     assert any(a.get("data") == "" for a in submits)
 
 
+def test_start_auto_trust_poll_failure_marks_start_failed(state_dir, workdir):
+    def dispatch(name, args):
+        if name == "terminal":
+            return json.dumps({"session_id": "abc"})
+        return json.dumps({"success": False, "error": "poll unavailable"})
+
+    mgr = SessionManager(dispatch=dispatch, state_dir=state_dir)
+    result = mgr.start(cli="claude", workdir=str(workdir), session_key="k", auto_trust=True)
+    assert result["success"] is False
+    assert result["error"] == "poll unavailable"
+    assert result["auto_trust"]["applied"] is False
+
+
+def test_start_auto_trust_submit_failure_marks_start_failed(state_dir, workdir):
+    def dispatch(name, args):
+        if name == "terminal":
+            return json.dumps({"session_id": "abc"})
+        if args.get("action") == "poll":
+            return json.dumps({"output": "Do you trust the files in this folder?", "status": "running"})
+        return json.dumps({"error": "submit unavailable"})
+
+    mgr = SessionManager(dispatch=dispatch, state_dir=state_dir)
+    result = mgr.start(cli="claude", workdir=str(workdir), session_key="k", auto_trust=True)
+    assert result["success"] is False
+    assert result["error"] == "submit unavailable"
+    assert result["auto_trust"]["applied"] is False
+
+
 # --- send / poll / log / stop / status / list -------------------------------
 
 def _started(fake_dispatch, state_dir, workdir, cli="claude", key="s1"):
@@ -173,6 +309,14 @@ def test_send_unknown_session(fake_dispatch, state_dir):
     assert out["success"] is False
 
 
+def test_send_propagates_process_error_payload(fake_dispatch, state_dir, workdir):
+    mgr = _started(fake_dispatch, state_dir, workdir)
+    fake_dispatch.set_responder("process", lambda args: {"error": "stdin closed"})
+    out = mgr.send(session_key="s1", prompt="hi")
+    assert out["success"] is False
+    assert out["error"] == "stdin closed"
+
+
 def test_poll_strips_ansi(fake_dispatch, state_dir, workdir):
     mgr = _started(fake_dispatch, state_dir, workdir)
     fake_dispatch.set_responder(
@@ -192,6 +336,38 @@ def test_poll_tails_lines(fake_dispatch, state_dir, workdir):
     assert out["output"].splitlines() == ["line17", "line18", "line19"]
 
 
+def test_poll_propagates_process_failure(fake_dispatch, state_dir, workdir):
+    mgr = _started(fake_dispatch, state_dir, workdir)
+    fake_dispatch.set_responder(
+        "process",
+        lambda args: {"success": False, "error": "poll failed"},
+    )
+    out = mgr.poll(session_key="s1")
+    assert out["success"] is False
+    assert out["error"] == "poll failed"
+    assert out["raw"] == {"success": False, "error": "poll failed"}
+
+
+def test_poll_propagates_error_payload_without_success_flag(fake_dispatch, state_dir, workdir):
+    mgr = _started(fake_dispatch, state_dir, workdir)
+    fake_dispatch.set_responder("process", lambda args: {"error": "process not found"})
+    out = mgr.poll(session_key="s1")
+    assert out["success"] is False
+    assert out["error"] == "process not found"
+
+
+def test_poll_propagates_error_payload_even_with_partial_output(fake_dispatch, state_dir, workdir):
+    mgr = _started(fake_dispatch, state_dir, workdir)
+    fake_dispatch.set_responder(
+        "process",
+        lambda args: {"error": "process failed", "output": "partial output", "status": "dead"},
+    )
+    out = mgr.poll(session_key="s1")
+    assert out["success"] is False
+    assert out["error"] == "process failed"
+    assert out["raw"]["output"] == "partial output"
+
+
 def test_log_passes_offset_limit(fake_dispatch, state_dir, workdir):
     mgr = _started(fake_dispatch, state_dir, workdir)
     fake_dispatch.calls.clear()
@@ -199,6 +375,14 @@ def test_log_passes_offset_limit(fake_dispatch, state_dir, workdir):
     mgr.log(session_key="s1", offset=5, limit=10)
     proc = fake_dispatch.calls_for("process")[0]
     assert proc == {"action": "log", "session_id": "sess-1", "offset": 5, "limit": 10}
+
+
+def test_log_propagates_process_error_payload(fake_dispatch, state_dir, workdir):
+    mgr = _started(fake_dispatch, state_dir, workdir)
+    fake_dispatch.set_responder("process", lambda args: {"error": "log unavailable"})
+    out = mgr.log(session_key="s1")
+    assert out["success"] is False
+    assert out["error"] == "log unavailable"
 
 
 def test_stop_claude_sends_slash_exit_then_kill(fake_dispatch, state_dir, workdir):

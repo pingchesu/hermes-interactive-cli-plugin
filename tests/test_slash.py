@@ -17,6 +17,31 @@ def test_parse_start_requires_two_args():
     assert out == {"action": "start", "cli": "claude", "workdir": "/tmp/proj"}
 
 
+def test_parse_start_accepts_named_args():
+    assert parse("start claude workdir=/tmp/proj") == {
+        "action": "start",
+        "cli": "claude",
+        "workdir": "/tmp/proj",
+    }
+    assert parse("start cli=claude workdir=/tmp/proj") == {
+        "action": "start",
+        "cli": "claude",
+        "workdir": "/tmp/proj",
+    }
+    assert parse("start workdir=/tmp/proj cli=claude session_key=abc auto_trust=true") == {
+        "action": "start",
+        "cli": "claude",
+        "workdir": "/tmp/proj",
+        "session_key": "abc",
+        "auto_trust": True,
+    }
+
+
+def test_parse_start_strips_chat_wrappers_from_workdir():
+    assert parse("start claude `/tmp/proj`")["workdir"] == "/tmp/proj"
+    assert parse("start claude </tmp/proj>")["workdir"] == "/tmp/proj"
+
+
 def test_parse_start_quoted_workdir():
     out = parse('start claude "/tmp/some path"')
     assert out["workdir"] == "/tmp/some path"

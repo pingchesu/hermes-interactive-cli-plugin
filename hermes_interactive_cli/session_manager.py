@@ -20,7 +20,16 @@ DispatchFn = Callable[[str, Dict[str, Any]], Any]
 
 
 def _env_session_key() -> Optional[str]:
-    """Derive a session key from Hermes session env vars, if available."""
+    """Derive a session key from Hermes session env vars, if available.
+
+    Messaging gateway sessions expose platform/chat/thread pieces. The TUI
+    slash-command path exposes a single opaque ``HERMES_SESSION_KEY`` instead;
+    prefer it when present so plugin slash commands in the same TUI session can
+    find the session started by earlier plugin slash commands.
+    """
+    direct = (os.environ.get("HERMES_SESSION_KEY") or "").strip()
+    if direct:
+        return direct
     platform = os.environ.get("HERMES_SESSION_PLATFORM")
     chat_id = os.environ.get("HERMES_SESSION_CHAT_ID")
     thread_id = os.environ.get("HERMES_SESSION_THREAD_ID")
@@ -211,6 +220,10 @@ class SessionManager:
                 env_key = _env_session_key()
                 if env_key and env_key in self._sessions:
                     return self._sessions[env_key]
+                if not env_key:
+                    active = [rec for rec in self._sessions.values() if not rec.closed]
+                    if len(active) == 1:
+                        return active[0]
             return None
 
     def list_sessions(self) -> List[Dict[str, Any]]:

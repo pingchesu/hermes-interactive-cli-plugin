@@ -19,14 +19,22 @@ def test_derive_explicit_wins(monkeypatch):
 
 
 def test_derive_from_env_when_no_explicit(monkeypatch):
+    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "slack")
     monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "C1")
     monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "T9")
     assert derive_session_key(None, "claude", "/tmp") == "slack:C1:T9"
 
 
+def test_derive_prefers_direct_hermes_session_key(monkeypatch):
+    monkeypatch.setenv("HERMES_SESSION_KEY", "tui-session-123")
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "slack")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "C1")
+    assert derive_session_key(None, "claude", "/tmp") == "tui-session-123"
+
+
 def test_derive_fallback_default(monkeypatch):
-    for k in ("HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_THREAD_ID"):
+    for k in ("HERMES_SESSION_KEY", "HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_THREAD_ID"):
         monkeypatch.delenv(k, raising=False)
     assert derive_session_key(None, "claude", "/tmp/proj") == "default:claude:/tmp/proj"
 
@@ -307,6 +315,26 @@ def test_send_unknown_session(fake_dispatch, state_dir):
     mgr = SessionManager(dispatch=fake_dispatch, state_dir=state_dir)
     out = mgr.send(session_key="ghost", prompt="hi")
     assert out["success"] is False
+
+
+def test_send_without_key_uses_lone_active_session(fake_dispatch, state_dir, workdir, monkeypatch):
+    for k in ("HERMES_SESSION_KEY", "HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_THREAD_ID"):
+        monkeypatch.delenv(k, raising=False)
+    mgr = _started(fake_dispatch, state_dir, workdir, key="only-active")
+    fake_dispatch.calls.clear()
+    out = mgr.send(prompt="hi")
+    assert out["success"] is True
+    assert out["session_key"] == "only-active"
+
+
+def test_send_without_key_is_ambiguous_with_multiple_active_sessions(fake_dispatch, state_dir, workdir, monkeypatch):
+    for k in ("HERMES_SESSION_KEY", "HERMES_SESSION_PLATFORM", "HERMES_SESSION_CHAT_ID", "HERMES_SESSION_THREAD_ID"):
+        monkeypatch.delenv(k, raising=False)
+    mgr = _started(fake_dispatch, state_dir, workdir, key="a")
+    mgr.start(cli="claude", workdir=str(workdir), session_key="b")
+    out = mgr.send(prompt="hi")
+    assert out["success"] is False
+    assert out["error"] == "no matching session found"
 
 
 def test_send_propagates_process_error_payload(fake_dispatch, state_dir, workdir):
